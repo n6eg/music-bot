@@ -326,15 +326,40 @@ function getYtDlpJson() {
  * @param {number} limit - number of results (1..20)
  * @returns {Promise<Array<{name:string,url:string,duration:number,id:string}>>}
  */
+function hasYouTubeAuth() {
+  try {
+    const extra = typeof globalThis.__ytdlpExtraFlags === "function" ? globalThis.__ytdlpExtraFlags() : null;
+    if (extra && (extra.cookies || extra.cookiesFromBrowser)) return true;
+  } catch (_) { }
+  return false;
+}
+
+function isYouTubeBotCooldownActive() {
+  return !hasYouTubeAuth() && Boolean(globalThis.__ytBotBlockedUntil && Date.now() < globalThis.__ytBotBlockedUntil);
+}
+
 async function ytSearch(query, limit = 5) {
   const cleanQ = String(query || "").trim().toLowerCase();
   const cacheKey = `yt:${limit}:${cleanQ}`;
   const cached = getCachedResult(cacheKey);
   if (cached) return cached;
 
+  const n = Math.min(20, Math.max(1, Math.floor(limit) || 1));
+
+  if (isYouTubeBotCooldownActive()) {
+    try {
+      const { searchYouTubeFallback } = require("./youtube-engine");
+      const fallbackResults = await searchYouTubeFallback(query, n);
+      if (fallbackResults.length > 0) {
+        setCachedResult(cacheKey, fallbackResults);
+        return fallbackResults;
+      }
+    } catch (_) { }
+    return [];
+  }
+
   const jsonFn = getYtDlpJson();
   if (typeof jsonFn !== "function") return [];
-  const n = Math.min(20, Math.max(1, Math.floor(limit) || 1));
   let data;
   try {
     // NOTE: noCallHome was removed - "--no-call-home" is deprecated by newer
@@ -413,6 +438,22 @@ async function resolveQueryToUrl(query, soundcloudPlugin, config) {
   const cacheKey = `res:${platform}:${cleanQ}`;
   const cached = getCachedResult(cacheKey);
   if (cached) return cached;
+
+  // Fast-path: if YouTube already hit datacenter bot-check without cookies,
+  // go straight to SoundCloud (<300ms) instead of wasting seconds on YouTube.
+  if (platform === "youtube" && isYouTubeBotCooldownActive() && soundcloudPlugin) {
+    const scTrack = await searchSoundCloudBest(soundcloudPlugin, [query]);
+    if (scTrack?.url) {
+      const result = {
+        url: scTrack.url,
+        engine: "soundcloud",
+        name: scTrack.name || scTrack.title,
+        duration: scTrack.duration
+      };
+      setCachedResult(cacheKey, result);
+      return result;
+    }
+  }
 
   // Try YouTube first when YouTube is the active platform; multi-engine
   // playback in youtube-engine.js handles extraction and SoundCloud fallback.

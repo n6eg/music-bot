@@ -227,6 +227,18 @@ function buildPipeStrategies(cookiesFile) {
   return strategies;
 }
 
+function hasCookiesConfigured() {
+  try {
+    const extra = typeof globalThis.__ytdlpExtraFlags === "function" ? globalThis.__ytdlpExtraFlags() : null;
+    if (extra && (extra.cookies || extra.cookiesFromBrowser)) return true;
+  } catch (_) { }
+  return false;
+}
+
+function isBotCheckCooldownActive() {
+  return !hasCookiesConfigured() && Boolean(globalThis.__ytBotBlockedUntil && Date.now() < globalThis.__ytBotBlockedUntil);
+}
+
 async function tryYtDlpPipe(videoUrl) {
   const ytBin = getYtDlpBinaryPath();
   const extra = (typeof globalThis.__ytdlpExtraFlags === "function" ? globalThis.__ytdlpExtraFlags() : {}) || {};
@@ -237,6 +249,7 @@ async function tryYtDlpPipe(videoUrl) {
   }
 
   const strategies = buildPipeStrategies(cookiesFile);
+  const onCloud = process.env.RENDER === "true" || !!process.env.RENDER_EXTERNAL_URL;
 
   let lastErr = null;
   let unauthBotChecks = 0;
@@ -249,8 +262,8 @@ async function tryYtDlpPipe(videoUrl) {
       lastErr = err;
       if (!st.cookiesFile && /sign in to confirm|not a bot|please sign in/i.test(String(err?.message || ""))) {
         unauthBotChecks++;
-        if (unauthBotChecks >= 2) {
-          globalThis.__ytBotBlockedUntil = Date.now() + 5 * 60 * 1000;
+        if (onCloud || unauthBotChecks >= 2) {
+          globalThis.__ytBotBlockedUntil = Date.now() + 30 * 60 * 1000;
           break;
         }
       }
@@ -643,10 +656,27 @@ function patchYtDlpPlugin(ytdlpPlugin, soundCloudPlugin) {
 
   if (originalResolve) {
     ytdlpPlugin.resolve = async function (url, options = {}) {
+      const videoId = extractVideoId(url);
+      if (videoId && isBotCheckCooldownActive()) {
+        const fastMeta = await resolveYouTubeMetadataFallback(videoId);
+        if (fastMeta?.title) {
+          const { Song } = require("distube");
+          return new Song({
+            plugin: ytdlpPlugin,
+            source: "youtube",
+            playFromSource: true,
+            id: videoId,
+            name: fastMeta.title,
+            url: `https://www.youtube.com/watch?v=${videoId}`,
+            thumbnail: fastMeta.thumbnail,
+            duration: fastMeta.duration || 0,
+            uploader: fastMeta.author ? { name: fastMeta.author } : undefined
+          }, options);
+        }
+      }
       try {
         return await originalResolve(url, options);
       } catch (err) {
-        const videoId = extractVideoId(url);
         if (!videoId) throw err;
         const meta = await resolveYouTubeMetadataFallback(videoId);
         if (!meta?.title) throw err;
@@ -695,30 +725,34 @@ function patchYtDlpPlugin(ytdlpPlugin, soundCloudPlugin) {
     const errors = [];
 
     // 1. yt-dlp binary piped stdout (WebM/Opus preferred, Deno/Node JS runtime)
-    try {
-      return await tryYtDlpPipe(song.url);
-    } catch (e1) {
-      errors.push(`yt-dlp: ${e1.message}`);
+    if (!isBotCheckCooldownActive()) {
+      try {
+        return await tryYtDlpPipe(song.url);
+      } catch (e1) {
+        errors.push(`yt-dlp: ${e1.message}`);
+      }
     }
 
-    // 2. youtubei.js (Innertube multi-client)
-    try {
-      return await tryYoutubeiStream(videoId);
-    } catch (e2) {
-      errors.push(`youtubei: ${e2.message}`);
-    }
+    // 2 & 3. Skip slow youtubei base.js download & Piped mirrors when YouTube
+    // bot-check cooldown is active and SoundCloud fallback is available.
+    if (!isBotCheckCooldownActive() || !soundCloudPlugin) {
+      try {
+        return await tryYoutubeiStream(videoId);
+      } catch (e2) {
+        errors.push(`youtubei: ${e2.message}`);
+      }
 
-    // 3. Piped / Invidious public or custom mirrors
-    try {
-      return await tryPipedOrInvidiousStream(videoId);
-    } catch (e3) {
-      errors.push(`piped/invidious: ${e3.message}`);
+      try {
+        return await tryPipedOrInvidiousStream(videoId);
+      } catch (e3) {
+        errors.push(`piped/invidious: ${e3.message}`);
+      }
     }
 
     // 4. SoundCloud automatic fallback so playback succeeds even if YouTube bans host IP
     if (soundCloudPlugin && (song.name || song.metadata?.originalQuery)) {
       try {
-        console.log(`[youtube-engine] All YouTube engines blocked for "${song.name || song.metadata?.originalQuery}" -> falling back to SoundCloud`);
+        console.log(`[youtube-engine] Falling back to SoundCloud for "${song.name || song.metadata?.originalQuery}"`);
         const { searchSoundCloudBest } = require("./helpers");
         const scTrack = await searchSoundCloudBest(soundCloudPlugin, [
           song.metadata?.originalQuery,
@@ -743,10 +777,50 @@ function patchYtDlpPlugin(ytdlpPlugin, soundCloudPlugin) {
   return ytdlpPlugin;
 }
 
+let _warmupStarted = false;
+function warmupAudioEngines(soundCloudPlugin) {
+  if (_warmupStarted) return;
+  _warmupStarted = true;
+
+  // 1. Pre-warm SoundCloud client_id so first search has zero scrape delay
+  if (soundCloudPlugin?.soundcloud?.api?.getClientId) {
+    soundCloudPlugin.soundcloud.api.getClientId()
+      .then(() => console.log("✅ [warmup] SoundCloud client ready"))
+      .catch(() => { });
+  }
+
+  // 2. Pre-warm lightweight youtubei search client (no player JS download)
+  getInnertubeSearchClient().catch(() => { });
+
+  // 3. On Render without cookies, probe YouTube once in background so the first
+  //    -play command never waits 20-30s discovering datacenter bot-check.
+  const onCloud = process.env.RENDER === "true" || !!process.env.RENDER_EXTERNAL_URL;
+  if (onCloud && !hasCookiesConfigured()) {
+    const ytBin = getYtDlpBinaryPath();
+    const args = ["--no-warnings", "--quiet", "--skip-download", "--simulate"];
+    if (globalThis.__ytdlpSupportsJsRuntimes) args.push("--js-runtimes", `node:${process.execPath}`);
+    args.push("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    const proc = spawn(ytBin, args, { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+    let stderr = "";
+    proc.stderr.on("data", (d) => { if (stderr.length < 800) stderr += d.toString(); });
+    const t = setTimeout(() => { try { proc.kill("SIGKILL"); } catch (_) { } }, 10000);
+    if (typeof t.unref === "function") t.unref();
+    proc.on("close", (code) => {
+      clearTimeout(t);
+      if (code !== 0 && /sign in to confirm|not a bot|please sign in/i.test(stderr)) {
+        globalThis.__ytBotBlockedUntil = Date.now() + 30 * 60 * 1000;
+        console.log("⚡ [warmup] YouTube bot-check detected on host; fast SoundCloud routing enabled");
+      }
+    });
+    proc.on("error", () => clearTimeout(t));
+  }
+}
+
 module.exports = {
   extractVideoId,
   searchYouTubeFallback,
   downloadYouTubeToLocalFile,
   setStreamUrlOverride,
+  warmupAudioEngines,
   patchYtDlpPlugin
 };

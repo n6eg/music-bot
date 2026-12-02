@@ -24,7 +24,7 @@ const fs = require("fs");
 const path = require("path");
 
 const PKG_DIST = path.join(__dirname, "..", "node_modules", "@distube", "yt-dlp", "dist");
-const MARKER = "__YTDLP_HARDENED_JSON_V2__";
+const MARKER = "__YTDLP_HARDENED_JSON_V3__";
 
 // ---------------------------------------------------------------------------
 // Hardened json() implementation injected into the bundle.
@@ -85,9 +85,14 @@ function buildHardenedJson(spawnExpr) {
     "    const bot1 = __isBotCheck(msg1);",
     "    if (!bot1 && !/requested format is not available|no video formats|no formats available/i.test(msg1)) throw err1;",
     "    if (/^ytsearch\\d*:/i.test(String(url)) && bot1) throw new Error(__friendly);",
+    "    const __onCloud = process.env.RENDER === 'true' || !!process.env.RENDER_EXTERNAL_URL;",
+    "    if (bot1 && __onCloud && !__base.cookies && !__base.cookiesFromBrowser) {",
+    "      if (typeof globalThis !== 'undefined') globalThis.__ytBotBlockedUntil = Date.now() + 30 * 60 * 1000;",
+    "      throw new Error(__friendly);",
+    "    }",
     "    console.error('[yt-dlp] YouTube blocked the request (' + (bot1 ? 'bot-check' : 'no formats') + ') - trying fallback player clients...');",
     "    let clients = String(process.env.YTDLP_FALLBACK_CLIENTS || 'tv,mweb,android_vr,web_safari,ios').split(',').map((s) => s.trim()).filter((c) => c && c !== 'default');",
-    "    if (bot1 && !__base.cookies && !__base.cookiesFromBrowser) clients = clients.slice(0, 2);",
+    "    if (bot1 && !__base.cookies && !__base.cookiesFromBrowser) clients = clients.slice(0, 1);",
     "    let lastErr = err1;",
     "    let sawBotCheck = bot1;",
     "    const chain = clients.reduce((p, clientName) => p.catch(() => {",
@@ -108,7 +113,7 @@ function buildHardenedJson(spawnExpr) {
     "    return chain.catch(() => {",
     "      const msgL = String((lastErr && lastErr.message) || lastErr);",
     "      if (sawBotCheck && !__base.cookies && !__base.cookiesFromBrowser && typeof globalThis !== 'undefined') {",
-    "        globalThis.__ytBotBlockedUntil = Date.now() + 5 * 60 * 1000;",
+    "        globalThis.__ytBotBlockedUntil = Date.now() + 30 * 60 * 1000;",
     "      }",
     "      console.error('[yt-dlp] All fallback clients failed:', msgL.slice(0, 300));",
     "      throw new Error(sawBotCheck ? __friendly : (__friendly + ' [' + msgL.slice(0, 100) + ']'));",

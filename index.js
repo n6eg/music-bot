@@ -357,7 +357,8 @@ async function startBot(token, index) {
     patchYtDlpPlugin,
     extractVideoId,
     downloadYouTubeToLocalFile,
-    setStreamUrlOverride
+    setStreamUrlOverride,
+    warmupAudioEngines
   } = require("./youtube-engine");
   ensureStreamServer().catch(() => { });
 
@@ -639,6 +640,9 @@ async function startBot(token, index) {
 
     // Start auto-clean background job
     setupAutoCleanTimer();
+
+    // Background warmup (SoundCloud clientId + YouTube availability probe)
+    warmupAudioEngines(soundCloudPlugin);
   });
 
   // Handle Filters Menu Dropdown Interaction

@@ -1,12 +1,13 @@
 "use strict";
 
 // Local audio bridge for cloud hosts (Render / VPS) and Windows:
-//   1. Loopback HTTP stream server (`http://127.0.0.1:<port>/stream/:id` and
-//      `/file/:id` with full HTTP Range 206 support) so Node handles TLS,
-//      cookies, redirects, YouTube/Innertube streams, and `yt-dlp -o -` pipes
-//      while `ffmpeg` only reads from `127.0.0.1` or `file://`.
-//   2. Fast concurrent file cache for SoundCloud fragmented HLS playlists
-//      (`init.mp4` + `data*.m4s`) and direct audio files.
+//   1. Loopback HTTP stream server (`http://127.0.0.1:<port>/stream/:id`,
+//      `/file/:id`, and `/hls/:id` with progressive streaming + HTTP Range 206)
+//      so Node handles TLS, cookies, redirects, YouTube streams, and SoundCloud
+//      HLS while `ffmpeg` only reads from `127.0.0.1` or `file://`.
+//   2. Progressive HLS fetcher (`init.mp4` + segment 0 starts playback in ~0.5s
+//      while remaining segments prefetch concurrently into a seekable cache file
+//      so filters like Nightcore / Bassboost / seek also work cleanly).
 
 const crypto = require("crypto");
 const fs = require("fs");
@@ -20,14 +21,32 @@ const MAX_BYTES = 80 * 1024 * 1024;
 const TEMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "dule-audio-"));
 let counter = 0;
 
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16 });
+
 // ---------------------------------------------------------------------------
 // Loopback HTTP Stream & Range File Server (127.0.0.1 only)
 // ---------------------------------------------------------------------------
 const activeStreams = new Map();
 const activeFiles = new Map();
+const activeHls = new Map();
 let streamServer = null;
 let streamServerPort = null;
 let streamServerPromise = null;
+
+function mimeForExtension(ext) {
+  switch (String(ext || "").toLowerCase()) {
+    case ".mp3": return "audio/mpeg";
+    case ".m4a":
+    case ".mp4": return "audio/mp4";
+    case ".webm": return "audio/webm";
+    case ".ogg":
+    case ".opus": return "audio/ogg";
+    case ".wav": return "audio/wav";
+    case ".ts": return "video/mp2t";
+    default: return "application/octet-stream";
+  }
+}
 
 function serveRangeFile(req, res, entry) {
   let stat;
@@ -64,7 +83,6 @@ function serveRangeFile(req, res, entry) {
     let start = m[1] ? parseInt(m[1], 10) : 0;
     let end = m[2] ? parseInt(m[2], 10) : total - 1;
     if (!m[1] && m[2]) {
-      // Suffix range: bytes=-N
       const suffix = parseInt(m[2], 10);
       start = Math.max(0, total - suffix);
       end = total - 1;
@@ -95,6 +113,54 @@ function serveRangeFile(req, res, entry) {
   rs.pipe(res);
 }
 
+async function serveProgressiveHls(req, res, entry) {
+  // Once all segments have finished downloading to disk, serve with full Range support
+  if (entry.done && !entry.error && entry.filePath && fs.existsSync(entry.filePath)) {
+    serveRangeFile(req, res, entry);
+    return;
+  }
+
+  if (req.method === "HEAD") {
+    res.writeHead(200, {
+      "Content-Type": entry.contentType,
+      "Accept-Ranges": "none",
+      "Cache-Control": "no-store"
+    });
+    res.end();
+    return;
+  }
+
+  res.writeHead(200, {
+    "Content-Type": entry.contentType,
+    "Accept-Ranges": "none",
+    "Cache-Control": "no-store"
+  });
+
+  let closed = false;
+  res.on("close", () => { closed = true; });
+  res.on("error", () => { closed = true; });
+
+  try {
+    let nextChunkIdx = 0;
+    while (!closed && !res.destroyed) {
+      while (nextChunkIdx < entry.chunks.length && !closed && !res.destroyed) {
+        const buf = entry.chunks[nextChunkIdx++];
+        if (buf && buf.length > 0) {
+          const ok = res.write(buf);
+          if (!ok && !closed && !res.destroyed) {
+            await new Promise((r) => res.once("drain", r));
+          }
+        }
+      }
+      if (entry.done) break;
+      await new Promise((r) => entry.waiters.push(r));
+    }
+  } catch (_) {
+  } finally {
+    if (!res.destroyed) res.end();
+  }
+}
+
 function ensureStreamServer() {
   if (streamServerPort) return Promise.resolve(streamServerPort);
   if (streamServerPromise) return streamServerPromise;
@@ -103,6 +169,18 @@ function ensureStreamServer() {
     const srv = http.createServer((req, res) => {
       try {
         const u = new URL(req.url || "/", "http://127.0.0.1");
+
+        const hlsMatch = u.pathname.match(/^\/hls\/([a-f0-9]+)$/i);
+        if (hlsMatch) {
+          const entry = activeHls.get(hlsMatch[1]);
+          if (!entry) {
+            res.writeHead(404);
+            res.end("HLS stream expired");
+            return;
+          }
+          serveProgressiveHls(req, res, entry);
+          return;
+        }
 
         const fileMatch = u.pathname.match(/^\/file\/([a-f0-9]+)$/i);
         if (fileMatch) {
@@ -128,6 +206,10 @@ function ensureStreamServer() {
           res.end("Stream expired");
           return;
         }
+        if (entry.spoolDone && entry.spoolPath && fs.existsSync(entry.spoolPath)) {
+          serveRangeFile(req, res, { filePath: entry.spoolPath, contentType: entry.contentType });
+          return;
+        }
         if (req.method === "HEAD") {
           res.writeHead(200, {
             "Content-Type": entry.contentType || "application/octet-stream",
@@ -146,8 +228,9 @@ function ensureStreamServer() {
           clearTimeout(entry.unclaimedTimer);
           entry.unclaimedTimer = null;
         }
-        activeStreams.delete(match[1]);
-        entry.handler(req, res);
+        entry.handler(req, res, () => {
+          if (!entry.spoolDone) activeStreams.delete(match[1]);
+        });
       } catch (err) {
         if (!res.headersSent) res.writeHead(500);
         res.end();
@@ -195,32 +278,20 @@ async function registerFileStream(filePath, options = {}) {
   return `http://127.0.0.1:${port}/file/${id}`;
 }
 
-function mimeForExtension(ext) {
-  switch (String(ext || "").toLowerCase()) {
-    case ".mp3": return "audio/mpeg";
-    case ".m4a":
-    case ".mp4": return "audio/mp4";
-    case ".webm": return "audio/webm";
-    case ".ogg":
-    case ".opus": return "audio/ogg";
-    case ".wav": return "audio/wav";
-    case ".ts": return "video/mp2t";
-    default: return "application/octet-stream";
-  }
-}
-
 /**
- * Register a one-shot live audio stream handler served over
- * http://127.0.0.1:<port>/stream/:id.
+ * Register a live audio stream handler served over http://127.0.0.1:<port>/stream/:id.
  */
 async function registerStream(handler, options = {}) {
   const port = await ensureStreamServer();
   const id = crypto.randomBytes(10).toString("hex");
   const entry = {
+    id,
     handler,
     contentType: options.contentType || "application/octet-stream",
     claimed: false,
-    unclaimedTimer: null
+    unclaimedTimer: null,
+    spoolPath: null,
+    spoolDone: false
   };
 
   const ttl = Number(options.unclaimedTimeoutMs) || 60000;
@@ -236,12 +307,13 @@ async function registerStream(handler, options = {}) {
   if (typeof entry.unclaimedTimer.unref === "function") entry.unclaimedTimer.unref();
 
   activeStreams.set(id, entry);
-  return `http://127.0.0.1:${port}/stream/${id}`;
+  return { url: `http://127.0.0.1:${port}/stream/${id}`, entry };
 }
 
 /**
  * Serve an already-started child process (whose stdout was paused after
- * receiving `initialChunks`) cleanly to ffmpeg via loopback HTTP.
+ * receiving `initialChunks`) cleanly to ffmpeg via loopback HTTP, while
+ * spooling to a temp file so filters/seek can replay it cleanly.
  */
 async function registerChildStdoutStream(childProc, initialChunks, options = {}) {
   let finished = false;
@@ -253,7 +325,30 @@ async function registerChildStdoutStream(childProc, initialChunks, options = {})
     } catch (_) { }
   };
 
-  return registerStream((req, res) => {
+  const spoolPath = path.join(TEMP_DIR, `pipe-${process.pid}-${++counter}.bin`);
+  let spoolFd = null;
+  let spoolBytes = 0;
+  try {
+    spoolFd = fs.openSync(spoolPath, "w");
+  } catch (_) {
+    spoolFd = null;
+  }
+
+  const writeSpool = (buf) => {
+    if (spoolFd === null || !buf || !buf.length) return;
+    if (spoolBytes + buf.length > MAX_BYTES) {
+      try { fs.closeSync(spoolFd); } catch (_) { }
+      spoolFd = null;
+      try { fs.unlinkSync(spoolPath); } catch (_) { }
+      return;
+    }
+    try {
+      fs.writeSync(spoolFd, buf);
+      spoolBytes += buf.length;
+    } catch (_) { }
+  };
+
+  const { url, entry } = await registerStream((req, res, cleanup) => {
     res.writeHead(200, {
       "Content-Type": options.contentType || "application/octet-stream",
       "Accept-Ranges": "none",
@@ -261,32 +356,81 @@ async function registerChildStdoutStream(childProc, initialChunks, options = {})
     });
 
     for (const buf of initialChunks) {
-      if (buf && buf.length > 0 && !res.destroyed) {
-        res.write(buf);
+      if (buf && buf.length > 0) {
+        writeSpool(buf);
+        if (!res.destroyed) res.write(buf);
       }
     }
 
+    const closeSpool = (ok) => {
+      if (spoolFd !== null) {
+        try { fs.closeSync(spoolFd); } catch (_) { }
+        spoolFd = null;
+        if (ok && spoolBytes > 0) {
+          entry.spoolPath = spoolPath;
+          entry.spoolDone = true;
+          const keepTimer = setTimeout(() => activeStreams.delete(entry.id), 30 * 60 * 1000);
+          if (typeof keepTimer.unref === "function") keepTimer.unref();
+        } else {
+          try { fs.unlinkSync(spoolPath); } catch (_) { }
+          cleanup();
+        }
+      } else {
+        cleanup();
+      }
+    };
+
     if (!childProc.stdout || childProc.stdout.destroyed || childProc.stdout.readableEnded) {
       res.end();
+      closeSpool(true);
       killChild();
       return;
     }
 
     res.on("close", () => {
-      if (!res.writableFinished) killChild();
+      if (!res.writableFinished) {
+        closeSpool(false);
+        killChild();
+      }
     });
-    res.on("error", killChild);
+    res.on("error", () => {
+      closeSpool(false);
+      killChild();
+    });
 
+    childProc.stdout.on("data", (chunk) => {
+      writeSpool(chunk);
+      if (!res.destroyed) {
+        const ok = res.write(chunk);
+        if (!ok) childProc.stdout.pause();
+      }
+    });
+    res.on("drain", () => {
+      if (childProc.stdout && !childProc.stdout.destroyed) childProc.stdout.resume();
+    });
+    childProc.stdout.on("end", () => {
+      closeSpool(true);
+      if (!res.destroyed) res.end();
+    });
     childProc.stdout.on("error", () => {
+      closeSpool(false);
       if (!res.destroyed) res.end();
       killChild();
     });
-    childProc.stdout.pipe(res);
     childProc.stdout.resume();
   }, {
     contentType: options.contentType || "application/octet-stream",
-    onUnclaimed: killChild
+    onUnclaimed: () => {
+      if (spoolFd !== null) {
+        try { fs.closeSync(spoolFd); } catch (_) { }
+        spoolFd = null;
+        try { fs.unlinkSync(spoolPath); } catch (_) { }
+      }
+      killChild();
+    }
   });
+
+  return url;
 }
 
 /**
@@ -301,7 +445,7 @@ async function registerWebReaderStream(firstChunk, reader, options = {}) {
     try { reader.cancel().catch(() => { }); } catch (_) { }
   };
 
-  return registerStream(async (req, res) => {
+  const { url } = await registerStream(async (req, res, cleanup) => {
     res.writeHead(200, {
       "Content-Type": options.contentType || "application/octet-stream",
       "Accept-Ranges": "none",
@@ -328,15 +472,17 @@ async function registerWebReaderStream(firstChunk, reader, options = {}) {
         }
       }
     } catch (_) {
-      // Upstream closed or aborted
     } finally {
       cancelReader();
+      cleanup();
       if (!res.destroyed) res.end();
     }
   }, {
     contentType: options.contentType || "application/octet-stream",
     onUnclaimed: cancelReader
   });
+
+  return url;
 }
 
 /**
@@ -387,14 +533,16 @@ async function proxyRemoteAudioUrl(remoteUrl, extraHeaders = {}, timeoutMs = 100
 }
 
 // ---------------------------------------------------------------------------
-// File-cached HLS / direct downloader (concurrent + retry)
+// File-cached / Progressive HLS & direct downloader (concurrent + retry)
 // ---------------------------------------------------------------------------
-function fetchBuffer(url, redirects = 0, timeoutMs = 20000) {
+function fetchBuffer(url, redirects = 0, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
     let target;
     try { target = new URL(url); } catch (e) { reject(e); return; }
-    const lib = target.protocol === "https:" ? https : http;
+    const isHttps = target.protocol === "https:";
+    const lib = isHttps ? https : http;
     const req = lib.get(target, {
+      agent: isHttps ? httpsAgent : httpAgent,
       headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
     }, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
@@ -427,7 +575,7 @@ function fetchBuffer(url, redirects = 0, timeoutMs = 20000) {
   });
 }
 
-async function fetchBufferWithRetry(url, retries = 3, timeoutMs = 20000) {
+async function fetchBufferWithRetry(url, retries = 3, timeoutMs = 15000) {
   let lastErr = null;
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
@@ -435,7 +583,7 @@ async function fetchBufferWithRetry(url, retries = 3, timeoutMs = 20000) {
     } catch (err) {
       lastErr = err;
       if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, 300 * attempt));
+        await new Promise((r) => setTimeout(r, 250 * attempt));
       }
     }
   }
@@ -446,76 +594,172 @@ function cleanLines(text) {
   return text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 }
 
-async function downloadHlsToPath(playlistUrl, depth = 0) {
+async function resolveHlsPlaylist(playlistUrl, depth = 0) {
   if (depth > 3) throw new Error("HLS playlist too deep");
-  console.log("[local-audio] downloading HLS:", new URL(playlistUrl).host);
-  const text = (await fetchBufferWithRetry(playlistUrl, 3, 15000)).toString("utf8");
+  const text = (await fetchBufferWithRetry(playlistUrl, 3, 12000)).toString("utf8");
   const lines = cleanLines(text);
 
-  // Master playlist: pick the first variant.
   if (lines.some((l) => l.startsWith("#EXT-X-STREAM-INF"))) {
     const i = lines.findIndex((l) => l.startsWith("#EXT-X-STREAM-INF"));
     const variant = lines.slice(i + 1).find((l) => !l.startsWith("#"));
     if (!variant) throw new Error("master playlist has no variant");
-    return downloadHlsToPath(new URL(variant, playlistUrl).href, depth + 1);
+    return resolveHlsPlaylist(new URL(variant, playlistUrl).href, depth + 1);
   }
 
   if (lines.some((l) => /^#EXT-X-KEY:METHOD=(?!NONE)/i.test(l))) {
     throw new Error("encrypted HLS is not supported");
   }
 
-  const segments = lines.filter((l) => !l.startsWith("#"));
+  const segments = lines.filter((l) => !l.startsWith("#")).map((s) => new URL(s, playlistUrl).href);
   if (!segments.length) throw new Error("empty HLS playlist");
 
-  // SoundCloud serves fragmented MP4 (init.mp4 + data000.m4s ...). The init
-  // segment from EXT-X-MAP MUST be prepended or ffmpeg reports "Invalid data".
   const mapLine = lines.find((l) => l.startsWith("#EXT-X-MAP"));
   const mapUri = mapLine && (mapLine.match(/URI="([^"]+)"/) || [])[1];
-  console.log("[local-audio] HLS segments:", segments.length, "init:", !!mapUri);
+  const initUrl = mapUri ? new URL(mapUri, playlistUrl).href : null;
 
-  const ext = mapUri ? ".m4a" : ".ts";
+  return { segments, initUrl };
+}
+
+/**
+ * Progressive HLS streamer: fetches `init.mp4` + segment 0 immediately (~400ms)
+ * and returns a loopback URL right away while fetching the rest concurrently
+ * in the background and caching to disk for filter/seek replays.
+ */
+async function streamHlsProgressive(playlistUrl) {
+  const { segments, initUrl } = await resolveHlsPlaylist(playlistUrl);
+  const ext = initUrl ? ".m4a" : ".ts";
+  const contentType = initUrl ? "audio/mp4" : "video/mp2t";
+  const filePath = path.join(TEMP_DIR, "hls-" + process.pid + "-" + (++counter) + ext);
+
+  // Fetch init + first segment in parallel before returning URL to ffmpeg
+  const [initBuf, seg0] = await Promise.all([
+    initUrl ? fetchBufferWithRetry(initUrl, 3, 12000) : Promise.resolve(null),
+    fetchBufferWithRetry(segments[0], 3, 15000)
+  ]);
+
+  const port = await ensureStreamServer();
+  const id = crypto.randomBytes(10).toString("hex");
+  const entry = {
+    id,
+    filePath,
+    contentType,
+    chunks: [],
+    done: false,
+    error: null,
+    waiters: []
+  };
+
+  const wakeWaiters = () => {
+    while (entry.waiters.length > 0) {
+      const fn = entry.waiters.shift();
+      try { fn(); } catch (_) { }
+    }
+  };
+
+  if (initBuf) entry.chunks.push(initBuf);
+  entry.chunks.push(seg0);
+
+  const ttlTimer = setTimeout(() => activeHls.delete(id), 30 * 60 * 1000);
+  if (typeof ttlTimer.unref === "function") ttlTimer.unref();
+  activeHls.set(id, entry);
+
+  // Background worker downloads remaining segments concurrently and appends in order
+  (async () => {
+    const fd = fs.openSync(filePath, "w");
+    try {
+      if (initBuf) fs.writeSync(fd, initBuf);
+      fs.writeSync(fd, seg0);
+
+      if (segments.length > 1) {
+        const remaining = segments.length - 1;
+        const results = new Array(remaining);
+        const CONCURRENCY = 8;
+        let nextDownloadIdx = 0;
+        let nextEmitIdx = 0;
+
+        const flushInOrder = () => {
+          while (nextEmitIdx < remaining && results[nextEmitIdx]) {
+            const buf = results[nextEmitIdx];
+            results[nextEmitIdx] = null; // allow GC after writing to file + stream
+            fs.writeSync(fd, buf);
+            entry.chunks.push(buf);
+            nextEmitIdx++;
+            wakeWaiters();
+          }
+        };
+
+        async function worker() {
+          while (true) {
+            const i = nextDownloadIdx++;
+            if (i >= remaining) break;
+            const buf = await fetchBufferWithRetry(segments[i + 1], 3, 15000);
+            results[i] = buf;
+            flushInOrder();
+          }
+        }
+
+        const workers = [];
+        for (let w = 0; w < Math.min(CONCURRENCY, remaining); w++) {
+          workers.push(worker());
+        }
+        await Promise.all(workers);
+        flushInOrder();
+      }
+      entry.done = true;
+      wakeWaiters();
+    } catch (err) {
+      entry.error = err;
+      entry.done = true;
+      wakeWaiters();
+    } finally {
+      try { fs.closeSync(fd); } catch (_) { }
+      // Free in-memory chunks after active readers finish draining
+      if (!entry.error && fs.existsSync(filePath)) {
+        const gcTimer = setTimeout(() => { entry.chunks = []; }, 60000);
+        if (typeof gcTimer.unref === "function") gcTimer.unref();
+      }
+    }
+  })();
+
+  console.log(`[local-audio] Progressive HLS ready (1/${segments.length} segments): http://127.0.0.1:${port}/hls/${id}`);
+  return `http://127.0.0.1:${port}/hls/${id}`;
+}
+
+async function downloadHlsToPath(playlistUrl) {
+  const { segments, initUrl } = await resolveHlsPlaylist(playlistUrl);
+  const ext = initUrl ? ".m4a" : ".ts";
   const file = path.join(TEMP_DIR, "hls-" + process.pid + "-" + (++counter) + ext);
 
-  const initPromise = mapUri
-    ? fetchBufferWithRetry(new URL(mapUri, playlistUrl).href, 3, 15000)
+  const initPromise = initUrl
+    ? fetchBufferWithRetry(initUrl, 3, 12000)
     : Promise.resolve(null);
 
   const segBuffers = new Array(segments.length);
-  const CONCURRENCY = 6;
+  const CONCURRENCY = 10;
   let nextIdx = 0;
 
   async function worker() {
     while (true) {
       const idx = nextIdx++;
       if (idx >= segments.length) break;
-      const segUrl = new URL(segments[idx], playlistUrl).href;
-      segBuffers[idx] = await fetchBufferWithRetry(segUrl, 3, 20000);
+      segBuffers[idx] = await fetchBufferWithRetry(segments[idx], 3, 15000);
     }
   }
 
   const workers = [];
-  const workerCount = Math.min(CONCURRENCY, segments.length);
-  for (let w = 0; w < workerCount; w++) workers.push(worker());
-
+  for (let w = 0; w < Math.min(CONCURRENCY, segments.length); w++) workers.push(worker());
   const [initBuf] = await Promise.all([initPromise, ...workers]);
 
   const fd = fs.openSync(file, "w");
-  let bytes = 0;
   try {
-    if (initBuf) {
-      bytes += initBuf.length;
-      fs.writeSync(fd, initBuf);
-    }
+    if (initBuf) fs.writeSync(fd, initBuf);
     for (let i = 0; i < segBuffers.length; i++) {
-      const chunk = segBuffers[i];
-      if (!chunk) throw new Error(`missing HLS segment ${i}`);
-      bytes += chunk.length;
-      fs.writeSync(fd, chunk);
+      if (!segBuffers[i]) throw new Error(`missing HLS segment ${i}`);
+      fs.writeSync(fd, segBuffers[i]);
     }
   } finally {
     fs.closeSync(fd);
   }
-  console.log("[local-audio] HLS done:", bytes, "bytes");
   return file;
 }
 
@@ -527,24 +771,16 @@ function extensionFor(url, buffer) {
   return ".bin";
 }
 
-/**
- * Download an HLS playlist or direct audio file to a local temp file and
- * return a DisTube-compatible URL:
- *   - Linux: `file://...` (zero-overhead local file read)
- *   - Windows/others: `http://127.0.0.1:<port>/file/:id` (Range-capable HTTP;
- *     avoids DisTube's `file:///C:/...` -> `/C:/...` Windows path bug)
- */
 async function downloadRemoteAudio(remoteUrl) {
   if (typeof remoteUrl !== "string" || !/^https?:\/\//i.test(remoteUrl)) return remoteUrl;
 
-  let file;
   if (/\.m3u8(?:\?|$)/i.test(remoteUrl)) {
-    file = await downloadHlsToPath(remoteUrl);
-  } else {
-    const buf = await fetchBufferWithRetry(remoteUrl, 3, 25000);
-    file = path.join(TEMP_DIR, "audio-" + process.pid + "-" + (++counter) + extensionFor(remoteUrl, buf));
-    fs.writeFileSync(file, buf);
+    return streamHlsProgressive(remoteUrl);
   }
+
+  const buf = await fetchBufferWithRetry(remoteUrl, 3, 20000);
+  const file = path.join(TEMP_DIR, "audio-" + process.pid + "-" + (++counter) + extensionFor(remoteUrl, buf));
+  fs.writeFileSync(file, buf);
 
   if (process.platform === "linux") {
     return pathToFileURL(file).href;
@@ -563,26 +799,27 @@ function cleanupOldFiles(maxAgeMs = 6 * 60 * 60 * 1000) {
 }
 
 function patchSoundCloudPlugin(plugin) {
-  // Always bridge SoundCloud streams through Node (HLS concurrent cache or
-  // loopback HTTP) so ffmpeg never stalls on CDN TLS/HLS or dies on Render.
   if (!plugin || plugin.__localAudioPatched) return plugin;
   const original = plugin.getStreamURL.bind(plugin);
   plugin.getStreamURL = async function (song) {
     const remote = await original(song);
     try {
       cleanupOldFiles();
-      const local = await downloadRemoteAudio(remote);
-      if (local !== remote) {
-        console.log("[local-audio] SoundCloud stream ready locally:", local.startsWith("http") ? "loopback-file" : path.basename(local));
+      if (typeof remote === "string" && /\.m3u8(?:\?|$)/i.test(remote)) {
+        return await streamHlsProgressive(remote);
       }
-      return local;
+      if (typeof remote === "string" && /^https?:\/\//i.test(remote)) {
+        return await proxyRemoteAudioUrl(remote);
+      }
+      return remote;
     } catch (e) {
-      console.warn("[local-audio] SoundCloud download failed, trying loopback proxy:", e.message);
-      if (typeof remote === "string" && /^https?:\/\//i.test(remote) && !/\.m3u8(?:\?|$)/i.test(remote)) {
-        try {
-          return await proxyRemoteAudioUrl(remote);
-        } catch (_) { }
-      }
+      console.warn("[local-audio] SoundCloud bridge failed, falling back:", e.message);
+      try {
+        if (typeof remote === "string" && /\.m3u8(?:\?|$)/i.test(remote)) {
+          const file = await downloadHlsToPath(remote);
+          return process.platform === "linux" ? pathToFileURL(file).href : await registerFileStream(file);
+        }
+      } catch (_) { }
       return remote;
     }
   };
@@ -598,6 +835,7 @@ module.exports = {
   registerWebReaderStream,
   proxyRemoteAudioUrl,
   downloadRemoteAudio,
+  streamHlsProgressive,
   patchSoundCloudPlugin,
   TEMP_DIR
 };
