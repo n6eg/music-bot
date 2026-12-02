@@ -352,10 +352,18 @@ async function ytSearch(query, limit = 5) {
       simulate: true
     });
   } catch (e) {
+    try {
+      const { searchYouTubeFallback } = require("./youtube-engine");
+      const fallbackResults = await searchYouTubeFallback(query, n);
+      if (fallbackResults.length > 0) {
+        setCachedResult(cacheKey, fallbackResults);
+        return fallbackResults;
+      }
+    } catch (_) { }
     return []; // binary missing, offline, YouTube blocked... graceful fallback
   }
   const entries = Array.isArray(data) ? data : (data && Array.isArray(data.entries) ? data.entries : []);
-  const results = entries
+  let results = entries
     .filter((e) => e && (e.id || e.url))
     .map((e) => ({
       id: e.id,
@@ -363,6 +371,13 @@ async function ytSearch(query, limit = 5) {
       url: e.webpage_url || e.url || `https://www.youtube.com/watch?v=${e.id}`,
       duration: Number(e.duration) || 0
     }));
+
+  if (results.length === 0) {
+    try {
+      const { searchYouTubeFallback } = require("./youtube-engine");
+      results = await searchYouTubeFallback(query, n);
+    } catch (_) { }
+  }
 
   if (results.length > 0) {
     setCachedResult(cacheKey, results);
@@ -389,12 +404,6 @@ async function ytSearch(query, limit = 5) {
 function getEffectivePlatform(config) {
   const forced = String(process.env.MUSIC_PLATFORM || "").trim().toLowerCase();
   if (["youtube", "spotify", "soundcloud"].includes(forced)) return forced;
-  // Render is a datacenter host: YouTube bot-check reliably blocks audio
-  // extraction there. Default to a source that permits playback unless the
-  // server config explicitly selects something else. Windows/local keeps
-  // YouTube as before.
-  const onRender = process.env.RENDER === "true" || !!process.env.RENDER_EXTERNAL_URL;
-  if (onRender && !(config && config.platform)) return "soundcloud";
   return (config && config.platform) || "youtube";
 }
 
@@ -405,9 +414,8 @@ async function resolveQueryToUrl(query, soundcloudPlugin, config) {
   const cached = getCachedResult(cacheKey);
   if (cached) return cached;
 
-  // YouTube search is only attempted when it is the selected engine. On
-  // Render it is skipped entirely: YouTube's bot-check blocks the datacenter
-  // IP, so spending ~80s on search/extraction only to fail is pointless.
+  // Try YouTube first when YouTube is the active platform; multi-engine
+  // playback in youtube-engine.js handles extraction and SoundCloud fallback.
   if (platform === "youtube") {
     try {
       const [top] = await ytSearch(query, 1);

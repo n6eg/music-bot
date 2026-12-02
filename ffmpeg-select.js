@@ -13,18 +13,17 @@ function candidatePaths() {
   if (process.env.FFMPEG_BIN && process.env.FFMPEG_BIN.trim()) list.push(process.env.FFMPEG_BIN.trim());
   if (process.env.FFMPEG_PATH && process.env.FFMPEG_PATH.trim()) list.push(process.env.FFMPEG_PATH.trim());
 
-  // Linux: @ffmpeg-installer ships an older, very conservative static build
-  // that works on Render. Try it before ffmpeg-static.
+  // Linux: always prefer real system ffmpeg (installed via Docker/apt/nix with full
+  // OpenSSL, CA certs, and glibc DNS) before bundled static builds.
   if (process.platform === "linux") {
-    try { list.push(require("@ffmpeg-installer/ffmpeg").path); } catch (e) { }
+    list.push("/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "ffmpeg");
     try { list.push(require("ffmpeg-static")); } catch (e) { }
+    try { list.push(require("@ffmpeg-installer/ffmpeg").path); } catch (e) { }
   } else {
     try { list.push(require("ffmpeg-static")); } catch (e) { }
+    list.push("ffmpeg");
     try { list.push(require("@ffmpeg-installer/ffmpeg").path); } catch (e) { }
   }
-
-  // Last resort: system binaries.
-  list.push("/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg");
 
   return [...new Set(list.filter(Boolean))];
 }
@@ -44,8 +43,8 @@ function selectFfmpeg() {
       });
 
       // Functional decode test: generate a tiny PCM stream locally. This
-      // catches SIGSEGV / illegal-instruction binaries before playback.
-      execFileSync(bin, [
+      // catches SIGSEGV / illegal-instruction / empty-output binaries before playback.
+      const pcm = execFileSync(bin, [
         "-v", "error", "-nostdin",
         "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
         "-t", "0.1", "-f", "s16le", "pipe:1"
@@ -55,6 +54,10 @@ function selectFfmpeg() {
         maxBuffer: 1024 * 1024,
         stdio: ["ignore", "pipe", "pipe"]
       });
+
+      if (!Buffer.isBuffer(pcm) || pcm.length < 1024) {
+        throw new Error(`decode test produced insufficient PCM (${pcm ? pcm.length : 0} bytes)`);
+      }
 
       selected = bin;
       return bin;

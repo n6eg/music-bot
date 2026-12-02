@@ -1,21 +1,20 @@
-# Render Blueprint - deploy this bot as a Web Service.
-# After pushing to GitHub: Render Dashboard -> New -> Blueprint Instance ->
-# select this repository. Fill the sync:false values with the contents of
-# render.env (tokens, owner id, cookies base64).
+# Render Blueprint - deploy this bot as a Docker Web Service.
+# Using Docker ensures genuine system FFmpeg (with OpenSSL/DNS), Deno JS runtime
+# for yt-dlp YouTube challenge solving, and Python 3.
+# Render Dashboard -> New -> Blueprint Instance -> select this repository.
 services:
   - type: web
     name: dule-music-bot
-    runtime: node
+    runtime: docker
+    dockerfilePath: ./Dockerfile
     plan: free
     region: singapore
-    buildCommand: npm install
-    startCommand: node index.js
     healthCheckPath: /
     envVars:
-      - key: NODE_VERSION
-        value: 22.12.0
       - key: NODE_ENV
         value: production
+      - key: FFMPEG_BIN
+        value: /usr/bin/ffmpeg
       - key: OWNER_IDS
         sync: false
       - key: DISCORD_TOKEN_1
@@ -29,8 +28,8 @@ services:
       - key: YTDLP_COOKIES_BASE64
         sync: false
       - key: YTDLP_FALLBACK_CLIENTS
-        value: tv,web_safari,mweb,ios
+        value: default,tv,mweb,android_vr,web_safari,ios
       - key: MUSIC_PLATFORM
-        value: soundcloud
+        value: youtube
       - key: VOICE_RECONNECT_DELAY_MS
         value: 5000

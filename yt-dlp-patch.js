@@ -96,6 +96,19 @@ if (typeof globalThis.__ytdlpExtraFlags !== "function") {
         extractorArgs.push("youtube:player_client=" + process.env.YTDLP_PLAYER_CLIENTS);
       }
       if (extractorArgs.length) flags.extractorArgs = extractorArgs;
+
+      // Supply JS runtime (Deno and/or Node) so yt-dlp solves YouTube EJS challenges
+      if (globalThis.__ytdlpSupportsJsRuntimes) {
+        const runtimes = [];
+        if (process.platform !== "win32" && fs.existsSync("/usr/local/bin/deno")) {
+          runtimes.push("deno:/usr/local/bin/deno");
+        }
+        runtimes.push("node:" + process.execPath);
+        flags.jsRuntimes = runtimes;
+      }
+      if (globalThis.__ytdlpSupportsRemoteComponents) {
+        flags.remoteComponents = "ejs:github";
+      }
     } catch (e) { /* never break playback because of flag computation */ }
     return flags;
   };
@@ -197,6 +210,12 @@ function checkBinaries() {
         if (!probe.error && v && /^(yt-dlp\s|\d{4}\.)/i.test(v)) {
           console.log("✅ [yt-dlp]", v.split("\n")[0]);
           ytWorks = true;
+          try {
+            const helpProbe = spawnSync(ytBin, ["--help"], { encoding: "utf8", timeout: 10000 });
+            const helpText = String(helpProbe.stdout || "");
+            globalThis.__ytdlpSupportsJsRuntimes = /--js-runtimes\b/.test(helpText);
+            globalThis.__ytdlpSupportsRemoteComponents = /--remote-components\b/.test(helpText);
+          } catch (_) { }
         }
       } catch (e) { /* handled below */ }
 

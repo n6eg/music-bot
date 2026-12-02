@@ -267,6 +267,7 @@ async function handleCommand(message, client, distube, clientsMap) {
       } catch (e) { }
 
       let playQuery = originalQuery;
+      let resolvedName = null;
       try {
         // Platform wiring: plain-text names on the "youtube" platform are
         // resolved to YouTube's top result via yt-dlp (the same binary the
@@ -274,10 +275,8 @@ async function handleCommand(message, client, distube, clientsMap) {
         // SoundCloud extractor; spotify affects direct links only (Spotify
         // offers no open name-search API). URL input bypasses this entirely.
         const isUrl = /^https?:\/\//i.test(originalQuery);
-        let resolvedName = null;
         if (!isUrl && getEffectivePlatform(config) !== "spotify") {
-          // Resolve names through the configured engine. On Render this is
-          // SoundCloud, so no YouTube bot-check delay occurs.
+          // Resolve names through the configured engine.
           const resolved = await resolveQueryToUrl(originalQuery, executor._soundcloudPlugin, config);
           if (resolved?.url) {
             playQuery = resolved.url;
@@ -307,8 +306,11 @@ async function handleCommand(message, client, distube, clientsMap) {
         }
         message.delete().catch(() => {});
       } catch (err) {
-        // If YouTube fails with bot-check, automatically fallback to SoundCloud so playback never stops!
-        if (isBotCheckError(err?.message) && executor._soundcloudPlugin && !/soundcloud\.com/i.test(playQuery)) {
+        const errMsg = String(err?.message || err || "");
+        const isVoiceOrPermErr = /voice|channel|deafen|permission|connect|speak|sameRoom/i.test(errMsg);
+        // If YouTube extraction/playback fails for any reason (bot-check, 403, unavailable),
+        // automatically fall back to SoundCloud so playback keeps working.
+        if (!isVoiceOrPermErr && executor._soundcloudPlugin && !/soundcloud\.com/i.test(playQuery)) {
           try {
             console.log(`[bot-check fallback] YouTube blocked. Trying SoundCloud for: ${originalQuery}`);
             const scTracks = await executor._soundcloudPlugin.search(resolvedName || originalQuery, "track", 1);

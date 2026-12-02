@@ -352,21 +352,32 @@ async function startBot(token, index) {
     partials: [Partials.Channel, Partials.Message, Partials.GuildMember]
   });
 
+  const { ensureStreamServer, patchSoundCloudPlugin } = require("./local-audio");
+  const {
+    patchYtDlpPlugin,
+    extractVideoId,
+    downloadYouTubeToLocalFile,
+    setStreamUrlOverride
+  } = require("./youtube-engine");
+  ensureStreamServer().catch(() => { });
+
   const soundCloudPlugin = new SoundCloudPlugin();
-  // ffmpeg's own network stack crashes with SIGSEGV on Render. Download the
-  // remote HLS stream with Node first and give ffmpeg a local file instead.
-  require("./local-audio").patchSoundCloudPlugin(soundCloudPlugin);
+  // Proxy/cache SoundCloud streams via Node so ffmpeg never hits TLS/HLS/SIGSEGV errors.
+  patchSoundCloudPlugin(soundCloudPlugin);
   const plugins = [
     new SpotifyPlugin(),
     soundCloudPlugin
   ];
 
+  let ytdlpPlugin = null;
   if (YtDlpPlugin) {
     // update:false - the plugin downloads yt-dlp on every construction by
     // default. With 4 bots starting at once that means 4 concurrent writes to
     // the same binary -> EBUSY -> broken YouTube playback. Our own scheduler in
     // yt-dlp-patch.js already keeps the binary fresh.
-    plugins.push(new YtDlpPlugin({ update: false }));
+    ytdlpPlugin = new YtDlpPlugin({ update: false });
+    patchYtDlpPlugin(ytdlpPlugin, soundCloudPlugin);
+    plugins.push(ytdlpPlugin);
   }
 
   const distube = new DisTube(client, {
@@ -377,10 +388,7 @@ async function startBot(token, index) {
           loglevel: "warning"
         },
         input: {
-          reconnect: 1,
-          reconnect_streamed: 1,
-          reconnect_delay_max: 5,
-          user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+          analyzeduration: 2000000
         }
       }
     },
@@ -404,14 +412,8 @@ async function startBot(token, index) {
   attachVoiceGuard(client, distube);
 
   // DisTube Event Handlers with Exact Custom UI
-  let _retryStreams = new Map(); // guildId -> { songId, attempts, timer }
-
   distube.on("playSong", (queue, song) => {
     console.log(`[playSong] ${client.user?.tag} | guild ${queue.id} | ${song.name}`);
-    // Reset retry state for this song so we never retry twice on one track.
-    const prev = _retryStreams.get(queue.id);
-    if (prev && prev.timer) clearTimeout(prev.timer);
-    _retryStreams.set(queue.id, { songId: song.id, attempts: 0, timer: null });
 
     const filtersMenu = new StringSelectMenuBuilder()
       .setCustomId("distube_filters_menu")
@@ -446,142 +448,116 @@ async function startBot(token, index) {
       embeds: [embed],
       components: [row]
     }).catch(() => { });
-
-    // Hook the DisTubeStream's ffmpeg exit so a dead stream URL (no audio)
-    // triggers the re-resolve retry instead of silent playback.
-    try {
-      const dtStream = queue.voice?.stream;
-      if (dtStream && typeof dtStream.on === "function") {
-        dtStream.on("error", (streamErr) => {
-          if (!/FFMPEG_EXITED|ffmpeg exited/.test(String(streamErr?.message || streamErr))) return;
-          scheduleStreamRetry(queue, song);
-        });
-        // Also: if ffmpeg never produces readable data within ~12s, treat it
-        // as a dead URL (YouTube stream blocked/hanging) and retry once.
-        if (dtStream.audioResource && typeof dtStream.audioResource.on === "function") {
-          dtStream.audioResource.on("readable", () => { });
-        }
-      }
-    } catch (e) { /* never break the embed send */ }
   });
 
   distube.on("addSong", (queue, song) => {
     queue.textChannel?.send(`✅ **تمت إضافة إلى القائمة:** \`${song.name}\` - \`${song.formattedDuration}\``).catch(() => { });
   });
 
-  distube.on("error", (...args) => {
-    let err = null;
+  const _errorFallbackTried = new Set();
+
+  distube.on("error", async (error, queue, song) => {
+    let err = error instanceof Error ? error : null;
     try {
-      // Defensive: support both emitted shapes - (error, queue) and
-      // (textChannel/queue, error). Never crash on reporting an error.
-      err = args.find((a) => a instanceof Error) || null;
-      // Skip the Error object itself - the queue/textChannel is passed as the
-      // SECOND argument. Without this filter no playback error ever reaches
-      // Discord, so users only saw "searching..." and then silence.
-      const carrier = args.find(
-        (a) => a && typeof a === "object" && !(a instanceof Error) && !Array.isArray(a)
-      );
+      // Defensive: support legacy emitted arg shapes too
+      const argsList = [error, queue, song].filter((x) => x !== undefined);
+      if (!err) err = argsList.find((a) => a instanceof Error) || null;
+      const carrier = (queue && typeof queue === "object" && !(queue instanceof Error))
+        ? queue
+        : argsList.find((a) => a && typeof a === "object" && !(a instanceof Error) && !Array.isArray(a));
       const textChan =
         carrier?.textChannel && typeof carrier.textChannel.send === "function"
           ? carrier.textChannel
           : carrier && typeof carrier.send === "function"
             ? carrier
             : null;
+      const guildId = carrier?.id || textChan?.guildId || null;
+      const activeSong = song || carrier?.songs?.[0] || null;
+      const errMsg = String(err?.message || "");
+      const isVoiceOrPermErr = /voice|channel|deafen|permission|connect|speak/i.test(errMsg);
+      const isStreamOrFfmpegErr = /FFMPEG_EXITED|ffmpeg exited|NO_STREAM_URL|ERR_STREAM|Invalid data|moov atom/i.test(errMsg);
+
+      console.error("❌ DisTube error:", redact(errMsg || String(error || "unknown")));
+
+      if (err && activeSong?.name && !isVoiceOrPermErr && (isStreamOrFfmpegErr || extractVideoId(activeSong.url))) {
+        const dedupKey = `${guildId || "g"}:${activeSong.id || activeSong.url}`;
+        if (!_errorFallbackTried.has(dedupKey)) {
+          _errorFallbackTried.add(dedupKey);
+          setTimeout(() => _errorFallbackTried.delete(dedupKey), 60000);
+
+          // Wait briefly so DisTube's #handlePlayingError finishes queue.stop() before we re-queue
+          await new Promise((r) => setTimeout(r, 400));
+
+          const guildObj = guildId ? client.guilds?.cache?.get(guildId) : null;
+          const voiceCh =
+            carrier?.voice?.channel ||
+            carrier?.voiceChannel ||
+            (guildId ? distube.voices?.get(guildId)?.channel : null) ||
+            guildObj?.members?.me?.voice?.channel ||
+            null;
+
+          if (voiceCh) {
+            // Tier 1: If a YouTube pipe failed in ffmpeg, download to a seekable local file and retry once
+            if (isStreamOrFfmpegErr && extractVideoId(activeSong.url)) {
+              try {
+                console.log(`[recovery] Downloading YouTube track locally after ffmpeg error: ${activeSong.name}`);
+                const localFileUrl = await downloadYouTubeToLocalFile(activeSong.url);
+                setStreamUrlOverride(activeSong.url, localFileUrl);
+                await distube.play(voiceCh, activeSong.url, {
+                  textChannel: textChan || undefined,
+                  member: activeSong.member || undefined
+                });
+                return;
+              } catch (ytLocalErr) {
+                console.warn("[recovery] Local YouTube download retry failed:", ytLocalErr.message);
+              }
+            }
+
+            // Tier 2: Fall back to SoundCloud (which caches HLS locally via Node)
+            if (soundCloudPlugin && !/soundcloud\.com/i.test(activeSong.url || "")) {
+              try {
+                const scTracks = await soundCloudPlugin.search(activeSong.name, "track", 1).catch(() => null);
+                if (Array.isArray(scTracks) && scTracks[0]?.url) {
+                  await distube.play(voiceCh, scTracks[0].url, {
+                    textChannel: textChan || undefined,
+                    member: activeSong.member || undefined
+                  });
+                  textChan?.send(`🔊 **تم التحويل إلى ساوندكلاود لتشغيل الصوت بنجاح:** \`${activeSong.name}\``).catch(() => { });
+                  return;
+                }
+              } catch (scErr) {
+                console.warn("[recovery] SoundCloud fallback failed:", scErr.message);
+              }
+            }
+
+            // Tier 3: If SoundCloud itself hit a transient ffmpeg/stream error, retry once via fresh stream
+            if (isStreamOrFfmpegErr && /soundcloud\.com/i.test(activeSong.url || "")) {
+              try {
+                console.log(`[recovery] Retrying SoundCloud track once: ${activeSong.name}`);
+                await distube.play(voiceCh, activeSong.url, {
+                  textChannel: textChan || undefined,
+                  member: activeSong.member || undefined
+                });
+                return;
+              } catch (scRetryErr) {
+                console.warn("[recovery] SoundCloud retry failed:", scRetryErr.message);
+              }
+            }
+          }
+        }
+      }
+
       if (err && textChan) {
         const t = makeT(config.lang);
-        // YouTube bot-check failures get a clear, actionable message instead
-        // of the raw English yt-dlp error wall.
         const userMsg = isBotCheckError(err.message)
           ? t("botCheckFix")
           : String(err.message).slice(0, 150);
         textChan.send(`❌ **خطأ في التشغيل:** ${userMsg}`).catch(() => { });
       }
-    } catch (e) { }
-    console.error("❌ DisTube error:", redact(err?.message || String(args[0] || "unknown")));
-  });
-
-  // ------------------------------------------------------------------
-  // STREAM-URL RETRY (fixes "seems playing but silent" on hosts)
-  //
-  // Symptom: the playSong embed is sent the moment ffmpeg starts, but on
-  // many hosts the stream URL yt-dlp resolved is dead/blocked (host IP
-  // throttled by googlevideo, bot-check page served instead of media).
-  // ffmpeg then outputs silence, the queue shows "playing", but no sound.
-  //
-  // Fix: if ffmpeg exits quickly with a non-zero code (i.e. it never got
-  // real audio), re-resolve the stream URL ONCE with fresh yt-dlp args
-  // (which the hardened patch retries through multiple player clients)
-  // and restart the track instead of sitting silent.
-  // ------------------------------------------------------------------
-  const { YtDlpPlugin: _YtDlpPlugin, json: ytdlpJson } = (() => {
-    try {
-      return require("@distube/yt-dlp");
     } catch (e) {
-      return { YtDlpPlugin: null, json: null };
+      console.error("❌ DisTube error handler failed:", redact(e?.message || String(e)));
     }
-  })();
-
-  function scheduleStreamRetry(queue, song) {
-    const state = _retryStreams.get(queue.id);
-    if (!state || state.songId !== song.id) return; // song changed meanwhile
-    if (state.attempts >= 1) return; // only one retry per track
-    state.attempts++;
-
-    // Delay so the failure doesn't double-fire; give Discord time to idle out.
-    state.timer = setTimeout(async () => {
-      try {
-        const q = distube.getQueue(queue.id);
-        if (!q || q.songs[0]?.id !== song.id || !song.url) return;
-        if (!song.stream?.playFromSource) return; // only yt-dlp songs stream from URL
-
-        console.log(`[retry] ${song.name}: re-resolving stream URL (attempt ${state.attempts})`);
-        if (typeof ytdlpJson !== "function") return;
-        const info = await ytdlpJson(song.url, {
-          dumpSingleJson: true,
-          quiet: true,
-          noWarnings: true,
-          preferFreeFormats: true,
-          skipDownload: true,
-          simulate: true,
-          format: "ba/ba*"
-        });
-        if (Array.isArray(info)) return; // playlist should never land here
-        const freshUrl = info?.url;
-        if (!freshUrl) {
-          if (soundCloudPlugin) {
-            console.log(`[retry] No fresh YouTube URL. Falling back to SoundCloud for ${song.name}`);
-            const scSongs = await soundCloudPlugin.search(song.name, "track", 1).catch(() => null);
-            if (Array.isArray(scSongs) && scSongs[0]?.url) {
-              await q.play(scSongs[0].url, { skip: true });
-              queue.textChannel?.send(`🔊 **تم التحويل إلى ساوندكلاود لتشغيل الصوت بنجاح:** \`${song.name}\``).catch(() => {});
-              return;
-            }
-          }
-          return;
-        }
-
-        // Patch the song's stream URL in place and restart playback.
-        song.stream.url = freshUrl;
-        if (typeof song.stream.setStreamURL === "function") song.stream.setStreamURL(freshUrl);
-        await q.play(q.songs[0], { skip: true });
-        console.log(`[retry] ${song.name}: stream re-resolved, restarting`);
-      } catch (e) {
-        console.error("[retry] failed to re-resolve:", e?.message);
-        if (soundCloudPlugin) {
-          try {
-            const scSongs = await soundCloudPlugin.search(song.name, "track", 1).catch(() => null);
-            if (Array.isArray(scSongs) && scSongs[0]?.url) {
-              const q = distube.getQueue(queue.id);
-              if (q) {
-                await q.play(scSongs[0].url, { skip: true });
-                queue.textChannel?.send(`🔊 **تم التحويل إلى ساوندكلاود لتشغيل الصوت بنجاح:** \`${song.name}\``).catch(() => {});
-              }
-            }
-          } catch (scErr) { }
-        }
-      }
-    }, 2500);
-  }
+  });
 
   distube.on("ffmpegDebug", (msg) => {
     console.log("[ffmpeg]", msg);
@@ -701,9 +677,9 @@ async function startBot(token, index) {
           member: interaction.member
         });
       } catch (err) {
-        // Same safe fallback as the message command: YouTube bot-check on a
-        // datacenter IP must not leave the user with silence.
-        if (isBotCheckError(err?.message) && client._soundcloudPlugin && !/soundcloud\.com/i.test(playQuery)) {
+        const errMsg = String(err?.message || err || "");
+        const isVoiceOrPermErr = /voice|channel|deafen|permission|connect|speak/i.test(errMsg);
+        if (!isVoiceOrPermErr && client._soundcloudPlugin && !/soundcloud\.com/i.test(playQuery)) {
           try {
             const tracks = await client._soundcloudPlugin.search(resolvedName || query, "track", 1);
             if (Array.isArray(tracks) && tracks[0]?.url) {
