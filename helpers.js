@@ -458,6 +458,56 @@ async function resolveQueryToUrl(query, soundcloudPlugin, config) {
   return null;
 }
 
+function cleanYouTubeTitle(title) {
+  return String(title || "")
+    .replace(/\[[^\]]*\]|\([^)]*\)|【[^】]*】/g, " ")
+    .replace(/#\S+/g, " ")
+    .replace(/\b(official\s*(music\s*)?(video|audio|lyric(s)?)|lyrics|hd|4k|8k|mv|hq|حصريا|حصرياً|فيديو\s*كليب|كلمات|بالكلمات|بدون\s*موسيقى)\b/gi, " ")
+    .replace(/[|•·🔥🎵🎶✨⚡🔊]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Search SoundCloud across multiple query candidates (e.g. user's original query
+ * first, then cleaned YouTube title, then raw title), skipping raw URLs and
+ * catching SOUNDCLOUD_PLUGIN_NO_RESULT per candidate.
+ */
+async function searchSoundCloudBest(soundcloudPlugin, candidates) {
+  if (!soundcloudPlugin || typeof soundcloudPlugin.search !== "function") return null;
+  const seen = new Set();
+  const list = [];
+  for (const raw of (Array.isArray(candidates) ? candidates : [candidates])) {
+    const q = String(raw || "").trim();
+    if (!q || /^https?:\/\//i.test(q)) continue;
+    const key = q.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      list.push(q);
+    }
+    const cleaned = cleanYouTubeTitle(q);
+    if (cleaned && cleaned.length >= 2) {
+      const cKey = cleaned.toLowerCase();
+      if (!seen.has(cKey)) {
+        seen.add(cKey);
+        list.push(cleaned);
+      }
+    }
+  }
+
+  for (const q of list) {
+    try {
+      const tracks = await soundcloudPlugin.search(q, "track", 1);
+      if (Array.isArray(tracks) && tracks[0]?.url) {
+        return tracks[0];
+      }
+    } catch (_) {
+      // SOUNDCLOUD_PLUGIN_NO_RESULT or transient error -> try next candidate
+    }
+  }
+  return null;
+}
+
 module.exports = {
   aliasMap,
   looksLikeCommand,
@@ -471,5 +521,7 @@ module.exports = {
   formatDuration,
   ytSearch,
   resolveQueryToUrl,
-  getEffectivePlatform
+  getEffectivePlatform,
+  cleanYouTubeTitle,
+  searchSoundCloudBest
 };

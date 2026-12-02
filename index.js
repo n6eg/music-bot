@@ -261,7 +261,7 @@ const { handlePanelInteraction } = require("./panel");
 const { getConfig, saveConfig, getBotChannel247 } = require("./config-store");
 const { attachVoiceGuard } = require("./voice-guard");
 const { makeT, isBotCheckError } = require("./i18n");
-const { getEffectivePlatform } = require("./helpers");
+const { getEffectivePlatform, searchSoundCloudBest } = require("./helpers");
 
 // Opus encoder sanity check. @discordjs/opus only ships prebuilds up to a few
 // Node ABIs; on newer Node (e.g. v26) it fails to load and prism-media falls
@@ -516,13 +516,16 @@ async function startBot(token, index) {
             // Tier 2: Fall back to SoundCloud (which caches HLS locally via Node)
             if (soundCloudPlugin && !/soundcloud\.com/i.test(activeSong.url || "")) {
               try {
-                const scTracks = await soundCloudPlugin.search(activeSong.name, "track", 1).catch(() => null);
-                if (Array.isArray(scTracks) && scTracks[0]?.url) {
-                  await distube.play(voiceCh, scTracks[0].url, {
+                const scTrack = await searchSoundCloudBest(soundCloudPlugin, [
+                  activeSong.metadata?.originalQuery,
+                  activeSong.name
+                ]);
+                if (scTrack?.url) {
+                  await distube.play(voiceCh, scTrack.url, {
                     textChannel: textChan || undefined,
                     member: activeSong.member || undefined
                   });
-                  textChan?.send(`🔊 **تم التحويل إلى ساوندكلاود لتشغيل الصوت بنجاح:** \`${activeSong.name}\``).catch(() => { });
+                  textChan?.send(`🔊 **تم التحويل إلى ساوندكلاود لتشغيل الصوت بنجاح:** \`${scTrack.name || activeSong.name}\``).catch(() => { });
                   return;
                 }
               } catch (scErr) {
@@ -674,16 +677,20 @@ async function startBot(token, index) {
 
         await distube.play(voiceChannel, playQuery, {
           textChannel: interaction.channel,
-          member: interaction.member
+          member: interaction.member,
+          metadata: { originalQuery: query, resolvedName }
         });
       } catch (err) {
         const errMsg = String(err?.message || err || "");
         const isVoiceOrPermErr = /voice|channel|deafen|permission|connect|speak/i.test(errMsg);
         if (!isVoiceOrPermErr && client._soundcloudPlugin && !/soundcloud\.com/i.test(playQuery)) {
           try {
-            const tracks = await client._soundcloudPlugin.search(resolvedName || query, "track", 1);
-            if (Array.isArray(tracks) && tracks[0]?.url) {
-              await distube.play(voiceChannel, tracks[0].url, {
+            const scTrack = await searchSoundCloudBest(client._soundcloudPlugin, [
+              query,
+              resolvedName
+            ]);
+            if (scTrack?.url) {
+              await distube.play(voiceChannel, scTrack.url, {
                 textChannel: interaction.channel,
                 member: interaction.member
               });

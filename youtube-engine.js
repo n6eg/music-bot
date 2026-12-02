@@ -231,9 +231,15 @@ async function tryYtDlpPipe(videoUrl) {
   const ytBin = getYtDlpBinaryPath();
   const extra = (typeof globalThis.__ytdlpExtraFlags === "function" ? globalThis.__ytdlpExtraFlags() : {}) || {};
   const cookiesFile = extra.cookies || null;
+
+  if (!cookiesFile && globalThis.__ytBotBlockedUntil && Date.now() < globalThis.__ytBotBlockedUntil) {
+    throw new Error("YouTube bot-check cooldown active");
+  }
+
   const strategies = buildPipeStrategies(cookiesFile);
 
   let lastErr = null;
+  let unauthBotChecks = 0;
   for (const st of strategies) {
     try {
       const localUrl = await runYtDlpPipeOnce(ytBin, videoUrl, st);
@@ -241,6 +247,13 @@ async function tryYtDlpPipe(videoUrl) {
       return localUrl;
     } catch (err) {
       lastErr = err;
+      if (!st.cookiesFile && /sign in to confirm|not a bot|please sign in/i.test(String(err?.message || ""))) {
+        unauthBotChecks++;
+        if (unauthBotChecks >= 2) {
+          globalThis.__ytBotBlockedUntil = Date.now() + 5 * 60 * 1000;
+          break;
+        }
+      }
     }
   }
   throw lastErr || new Error("yt-dlp pipe failed");
@@ -311,6 +324,7 @@ async function downloadYouTubeToLocalFile(videoUrl) {
 // ---------------------------------------------------------------------------
 let _ytjsModulePromise = null;
 let _innertubePromise = null;
+let _searchInnertubePromise = null;
 let _shimConfigured = false;
 
 async function loadYoutubeiModule() {
@@ -341,6 +355,25 @@ async function loadYoutubeiModule() {
   return _ytjsModulePromise;
 }
 
+async function getInnertubeSearchClient() {
+  if (_searchInnertubePromise) return _searchInnertubePromise;
+  _searchInnertubePromise = (async () => {
+    const mod = await loadYoutubeiModule();
+    if (!mod || !mod.Innertube) return null;
+    try {
+      const yt = await mod.Innertube.create({
+        generate_session_locally: true,
+        retrieve_player: false
+      });
+      return { yt, mod };
+    } catch (err) {
+      _searchInnertubePromise = null;
+      return null;
+    }
+  })();
+  return _searchInnertubePromise;
+}
+
 async function getInnertubeClient() {
   if (_innertubePromise) return _innertubePromise;
   _innertubePromise = (async () => {
@@ -361,7 +394,7 @@ async function getInnertubeClient() {
 }
 
 async function searchWithYoutubei(query, limit = 5) {
-  const ctx = await getInnertubeClient();
+  const ctx = await getInnertubeSearchClient();
   if (!ctx) return [];
   try {
     const res = await ctx.yt.search(query, { type: "video" });
@@ -389,6 +422,45 @@ async function searchWithYoutubei(query, limit = 5) {
   } catch (_) {
     return [];
   }
+}
+
+async function resolveYouTubeMetadataFallback(videoId) {
+  const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+
+  // 1. youtubei.js lightweight metadata (no player JS download)
+  try {
+    const ctx = await getInnertubeSearchClient();
+    if (ctx) {
+      const info = await ctx.yt.getBasicInfo(videoId);
+      const basic = info?.basic_info;
+      if (basic?.title) {
+        return {
+          title: String(basic.title),
+          duration: Number(basic.duration) || 0,
+          thumbnail: basic.thumbnail?.[0]?.url || undefined,
+          author: basic.author || undefined
+        };
+      }
+    }
+  } catch (_) { }
+
+  // 2. YouTube oEmbed API (fast, never bot-checked)
+  try {
+    const data = await fetchJsonWithTimeout(
+      `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`,
+      3500
+    );
+    if (data?.title) {
+      return {
+        title: String(data.title),
+        duration: 0,
+        thumbnail: data.thumbnail_url || undefined,
+        author: data.author_name || undefined
+      };
+    }
+  } catch (_) { }
+
+  return null;
 }
 
 async function tryYoutubeiStream(videoId) {
@@ -564,7 +636,36 @@ function setStreamUrlOverride(songUrl, localUrl) {
 
 function patchYtDlpPlugin(ytdlpPlugin, soundCloudPlugin) {
   if (!ytdlpPlugin || ytdlpPlugin.__multiEnginePatched) return ytdlpPlugin;
+  const originalResolve = typeof ytdlpPlugin.resolve === "function"
+    ? ytdlpPlugin.resolve.bind(ytdlpPlugin)
+    : null;
   const originalGetStreamURL = ytdlpPlugin.getStreamURL.bind(ytdlpPlugin);
+
+  if (originalResolve) {
+    ytdlpPlugin.resolve = async function (url, options = {}) {
+      try {
+        return await originalResolve(url, options);
+      } catch (err) {
+        const videoId = extractVideoId(url);
+        if (!videoId) throw err;
+        const meta = await resolveYouTubeMetadataFallback(videoId);
+        if (!meta?.title) throw err;
+        const { Song } = require("distube");
+        console.log(`[youtube-engine] yt-dlp resolve blocked/failed; using metadata fallback for ${videoId}: ${meta.title}`);
+        return new Song({
+          plugin: ytdlpPlugin,
+          source: "youtube",
+          playFromSource: true,
+          id: videoId,
+          name: meta.title,
+          url: `https://www.youtube.com/watch?v=${videoId}`,
+          thumbnail: meta.thumbnail,
+          duration: meta.duration || 0,
+          uploader: meta.author ? { name: meta.author } : undefined
+        }, options);
+      }
+    };
+  }
 
   ytdlpPlugin.getStreamURL = async function (song) {
     if (!song?.url) throw new Error("Cannot get stream URL from invalid song");
@@ -615,14 +716,18 @@ function patchYtDlpPlugin(ytdlpPlugin, soundCloudPlugin) {
     }
 
     // 4. SoundCloud automatic fallback so playback succeeds even if YouTube bans host IP
-    if (soundCloudPlugin && song.name && typeof soundCloudPlugin.search === "function") {
+    if (soundCloudPlugin && (song.name || song.metadata?.originalQuery)) {
       try {
-        console.log(`[youtube-engine] All YouTube engines blocked for "${song.name}" -> falling back to SoundCloud`);
-        const scTracks = await soundCloudPlugin.search(song.name, "track", 1);
-        if (Array.isArray(scTracks) && scTracks[0]?.url) {
-          const scStreamUrl = await soundCloudPlugin.getStreamURL(scTracks[0]);
+        console.log(`[youtube-engine] All YouTube engines blocked for "${song.name || song.metadata?.originalQuery}" -> falling back to SoundCloud`);
+        const { searchSoundCloudBest } = require("./helpers");
+        const scTrack = await searchSoundCloudBest(soundCloudPlugin, [
+          song.metadata?.originalQuery,
+          song.name
+        ]);
+        if (scTrack?.url) {
+          const scStreamUrl = await soundCloudPlugin.getStreamURL(scTrack);
           if (scStreamUrl) {
-            console.log(`✅ [youtube-engine] Playing SoundCloud fallback for "${song.name}"`);
+            console.log(`✅ [youtube-engine] Playing SoundCloud fallback: "${scTrack.name}"`);
             return scStreamUrl;
           }
         }

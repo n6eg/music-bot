@@ -10,7 +10,7 @@ const {
   clearBotChannel247
 } = require("./config-store");
 const { suppressReconnect } = require("./voice-guard");
-const { aliasMap, safeSetNickname, setGuildAvatar, setGuildBanner, getChannelForBot, formatDuration, ytSearch, resolveQueryToUrl, getEffectivePlatform } = require("./helpers");
+const { aliasMap, safeSetNickname, setGuildAvatar, setGuildBanner, getChannelForBot, formatDuration, ytSearch, resolveQueryToUrl, getEffectivePlatform, searchSoundCloudBest } = require("./helpers");
 const { selfVoiceChannelId, buildRoomRange, collectSpreadStats, formatCensus, buildSpreadComponents, SPREAD_PROMPT_TEXT, executeSpread, formatSpreadResult } = require("./spread");
 const { makeT, isBotCheckError } = require("./i18n");
 
@@ -296,7 +296,8 @@ async function handleCommand(message, client, distube, clientsMap) {
         await execDistube.play(userVoiceChannel, playQuery, {
           message,
           textChannel: execTextChannel,
-          member: message.member
+          member: message.member,
+          metadata: { originalQuery, resolvedName }
         });
         console.log(`[play] distube.play resolved for "${originalQuery}"`);
 
@@ -313,13 +314,15 @@ async function handleCommand(message, client, distube, clientsMap) {
         if (!isVoiceOrPermErr && executor._soundcloudPlugin && !/soundcloud\.com/i.test(playQuery)) {
           try {
             console.log(`[bot-check fallback] YouTube blocked. Trying SoundCloud for: ${originalQuery}`);
-            const scTracks = await executor._soundcloudPlugin.search(resolvedName || originalQuery, "track", 1);
-            console.log(`[bot-check fallback] SoundCloud results: ${Array.isArray(scTracks) ? scTracks.length : 0}`);
-            if (Array.isArray(scTracks) && scTracks[0]?.url) {
-              console.log(`[bot-check fallback] playing SoundCloud URL: ${scTracks[0].url}`);
+            const scTrack = await searchSoundCloudBest(executor._soundcloudPlugin, [
+              originalQuery,
+              resolvedName
+            ]);
+            if (scTrack?.url) {
+              console.log(`[bot-check fallback] playing SoundCloud URL: ${scTrack.url}`);
               const execTextChannel =
                 executor.channels?.cache?.get(message.channelId) || message.channel;
-              await execDistube.play(userVoiceChannel, scTracks[0].url, {
+              await execDistube.play(userVoiceChannel, scTrack.url, {
                 message,
                 textChannel: execTextChannel,
                 member: message.member
@@ -333,7 +336,7 @@ async function handleCommand(message, client, distube, clientsMap) {
               break;
             }
           } catch (scErr) {
-            console.error("[bot-check fallback] SoundCloud search failed:", scErr.message);
+            console.error("[bot-check fallback] SoundCloud fallback failed:", scErr.message);
           }
         }
 
