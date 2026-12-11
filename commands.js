@@ -192,9 +192,16 @@ async function handleCommand(message, client, distube, clientsMap) {
       // is based on CURRENT data. The API truth always wins over the possibly-
       // stale cache - including when it reports the user just LEFT voice
       // (fresh=null must clear a stale non-null cached room).
+      // Use a short timeout so a slow Discord API doesn't delay commands.
       try {
-        freshMember = await message.guild.members.fetch(message.author.id);
-        userVoiceId = freshMember?.voice?.channelId ?? null;
+        const fetchPromise = message.guild.members.fetch(message.author.id);
+        freshMember = await Promise.race([
+          fetchPromise,
+          new Promise((resolve) => setTimeout(() => resolve(null), 1200))
+        ]);
+        if (freshMember && freshMember.voice) {
+          userVoiceId = freshMember.voice.channelId ?? null;
+        }
       } catch (e) { }
     }
 
@@ -259,12 +266,10 @@ async function handleCommand(message, client, distube, clientsMap) {
   switch (rawCmd) {
     case "play": {
       const originalQuery = args.join(" ");
-      if (!originalQuery) return replyMessage(message, "❌ **يرجى كتابة اسم الأغنية أو رابط الأغنية/قائمة التشغيل!**", config);
+      if (!originalQuery) return replyMessage(message, "? **???? ????? ??? ??????? ?? ???? ???????/????? ???????!**", config);
 
-      let searchMsg = null;
-      try {
-        searchMsg = await replyMessage(message, t("searchingPlay", originalQuery), config);
-      } catch (e) { }
+      // Don't block playback startup on the "searching" message round-trip.
+      const searchMsgPromise = replyMessage(message, t("searchingPlay", originalQuery), config).catch(() => null);
 
       let playQuery = originalQuery;
       let resolvedName = null;
@@ -275,15 +280,22 @@ async function handleCommand(message, client, distube, clientsMap) {
         // SoundCloud extractor; spotify affects direct links only (Spotify
         // offers no open name-search API). URL input bypasses this entirely.
         const isUrl = /^https?:\/\//i.test(originalQuery);
-        if (!isUrl && getEffectivePlatform(config) !== "spotify") {
-          // Resolve names through the configured engine.
-          const resolved = await resolveQueryToUrl(originalQuery, executor._soundcloudPlugin, config);
-          if (resolved?.url) {
-            playQuery = resolved.url;
-            resolvedName = resolved.name || null;
+        const platform = getEffectivePlatform(config);
+        if (!isUrl && platform !== "spotify") {
+          // Only pre-resolve when we need a SoundCloud URL. For YouTube,
+          // pass the query directly to DisTube/yt-dlp to avoid a double
+          // resolve (our ytSearch + DisTube's own extraction).
+          if (platform === "soundcloud") {
+            const resolved = await resolveQueryToUrl(originalQuery, executor._soundcloudPlugin, config);
+            if (resolved?.url) {
+              playQuery = resolved.url;
+              resolvedName = resolved.name || null;
+            }
+          } else {
+            // YouTube: let DisTube handle the query; keep a fast name hint.
+            resolvedName = originalQuery;
           }
         }
-
         // Resolve the text channel via the EXECUTOR client so playback
         // announcements are sent by the bot that actually plays the song.
         const execTextChannel =
@@ -302,6 +314,7 @@ async function handleCommand(message, client, distube, clientsMap) {
         console.log(`[play] distube.play resolved for "${originalQuery}"`);
 
         // Automatically clean up search and command messages so chat stays clean
+        const searchMsg = await searchMsgPromise;
         if (searchMsg && typeof searchMsg.delete === "function") {
           searchMsg.delete().catch(() => {});
         }
@@ -328,6 +341,7 @@ async function handleCommand(message, client, distube, clientsMap) {
                 member: message.member
               });
               console.log("[bot-check fallback] distube.play(SoundCloud) resolved");
+              const searchMsg = await searchMsgPromise;
               if (searchMsg && typeof searchMsg.delete === "function") {
                 searchMsg.delete().catch(() => {});
               }
@@ -340,6 +354,7 @@ async function handleCommand(message, client, distube, clientsMap) {
           }
         }
 
+        const searchMsg = await searchMsgPromise;
         if (searchMsg && typeof searchMsg.delete === "function") {
           searchMsg.delete().catch(() => {});
         }

@@ -413,8 +413,54 @@ async function startBot(token, index) {
   attachVoiceGuard(client, distube);
 
   // DisTube Event Handlers with Exact Custom UI
+  let _retryStreams = new Map(); // guildId -> { songId, attempts, timer }
+
+  async function retryOrFallback(queue, song, reason) {
+    try {
+      const state = _retryStreams.get(queue.id);
+      if (!state || state.songId !== song.id) return;
+      if (state.attempts >= 1) return;
+      state.attempts++;
+      console.warn(`[playback] retry/fallback (${reason}) for "${song?.name || "unknown"}"`);
+
+      // Prefer a fast SoundCloud fallback when available (more reliable on Render).
+      const q = distube.getQueue(queue.id);
+      const voiceCh = q?.voice?.channel || queue?.voice?.channel;
+      const textChan = q?.textChannel || queue?.textChannel;
+      if (soundCloudPlugin && song?.name && voiceCh) {
+        try {
+          const { searchSoundCloudBest } = require("./helpers");
+          const scTrack = await searchSoundCloudBest(soundCloudPlugin, [song.name]);
+          if (scTrack?.url) {
+            await distube.play(voiceCh, scTrack.url, {
+              textChannel: textChan,
+              member: song.member,
+              metadata: { originalQuery: song.name, resolvedName: scTrack.name || song.name }
+            });
+            textChan?.send(`?? *(?? ????? ????? ??????? ???????? ??? SoundCloud.)*`).catch(() => {});
+            return;
+          }
+        } catch (e) {
+          console.warn("[playback] SoundCloud fallback failed:", e?.message || e);
+        }
+      }
+    } catch (e) {
+      console.warn("[playback] retry/fallback error:", e?.message || e);
+    }
+  }
+
   distube.on("playSong", (queue, song) => {
     console.log(`[playSong] ${client.user?.tag} | guild ${queue.id} | ${song.name}`);
+    // Clear any pending dead-stream retry timer for this guild.
+    const prevState = _retryStreams.get(queue.id);
+    if (prevState && prevState.timer) {
+      clearTimeout(prevState.timer);
+      prevState.timer = null;
+    }
+    // Reset retry state for this song so we never retry twice on one track.
+    const prev = _retryStreams.get(queue.id);
+    if (prev && prev.timer) clearTimeout(prev.timer);
+    _retryStreams.set(queue.id, { songId: song.id, attempts: 0, timer: null });
 
     const filtersMenu = new StringSelectMenuBuilder()
       .setCustomId("distube_filters_menu")
@@ -449,6 +495,36 @@ async function startBot(token, index) {
       embeds: [embed],
       components: [row]
     }).catch(() => { });
+
+    // Hook the DisTubeStream's ffmpeg exit so a dead stream URL (no audio)
+    // triggers the re-resolve retry instead of silent playback.
+    try {
+      const dtStream = queue.voice?.stream;
+      if (dtStream && typeof dtStream.on === "function") {
+        dtStream.on("error", (streamErr) => {
+          if (!/FFMPEG_EXITED|ffmpeg exited/.test(String(streamErr?.message || streamErr))) return;
+          void retryOrFallback(queue, song, "ffmpeg-exit");
+        });
+        // Also: if ffmpeg never produces readable data within ~12s, treat it
+        // as a dead URL (YouTube stream blocked/hanging) and retry once.
+        const state = _retryStreams.get(queue.id);
+        if (state && state.timer) clearTimeout(state.timer);
+        if (state) {
+          state.timer = setTimeout(() => {
+            try {
+              const q = distube.getQueue(queue.id);
+              if (!q || q.songs[0]?.id !== song.id) return;
+              const ar = q.voice?.stream?.audioResource;
+              const started = !!(ar && (ar.readableLength > 0 || ar.ended || ar.started));
+              if (!started) {
+                console.warn(`[playSong] no audio data after timeout for "${song.name}" - scheduling retry`);
+                void retryOrFallback(queue, song, "no-audio-timeout");
+              }
+            } catch (e) { }
+          }, 12000);
+        }
+      }
+    } catch (e) { /* never break the embed send */ }
   });
 
   distube.on("addSong", (queue, song) => {
@@ -670,12 +746,18 @@ async function startBot(token, index) {
       try {
         const isUrl = /^https?:\/\//i.test(query);
         const curConfig = getConfig();
-        if (!isUrl && getEffectivePlatform(curConfig) !== "spotify") {
-          const { resolveQueryToUrl } = require("./helpers");
-          const resolved = await resolveQueryToUrl(query, client._soundcloudPlugin, curConfig);
-          if (resolved?.url) {
-            playQuery = resolved.url;
-            resolvedName = resolved.name || null;
+        const platform = getEffectivePlatform(curConfig);
+        if (!isUrl && platform !== "spotify") {
+          if (platform === "soundcloud") {
+            const { resolveQueryToUrl } = require("./helpers");
+            const resolved = await resolveQueryToUrl(query, client._soundcloudPlugin, curConfig);
+            if (resolved?.url) {
+              playQuery = resolved.url;
+              resolvedName = resolved.name || null;
+            }
+          } else {
+            // Let DisTube/yt-dlp resolve YouTube queries directly (faster than double-resolve).
+            resolvedName = query;
           }
         }
 
